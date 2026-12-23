@@ -14,39 +14,10 @@ from .triggers.cron_trigger import CronTrigger
 from .triggers.file_trigger import FileChangeTrigger
 from .triggers.http_trigger import HttpConditionTrigger
 
-try:
-    from .triggers.teams_trigger import TeamsMessageTrigger
-except ImportError as e:
-    TeamsMessageTrigger = None
-    TEAMS_TRIGGER_IMPORT_ERROR = e
-else:
-    TEAMS_TRIGGER_IMPORT_ERROR = None
-
 
 def create_trigger(config: TriggerConfig) -> BaseTrigger:
     """Factory function to create a trigger instance from config."""
-    config_dict = {
-        "cron": config.cron,
-        "timezone": config.timezone,
-        "paths": config.paths,
-        "debounce_seconds": config.debounce_seconds,
-        "url": config.url,
-        "headers": config.headers,
-        "condition": config.condition,
-        "operator": config.operator,
-        "chat_topic_contains": config.chat_topic_contains,
-        "chat_id": config.chat_id,
-        "sender_displayname": config.sender_displayname,
-        "allowed_chat_ids": config.allowed_chat_ids,
-        "allowed_chat_topic_contains": config.allowed_chat_topic_contains,
-        "allowed_sender_displaynames": config.allowed_sender_displaynames,
-        "allowed_sender_ids": config.allowed_sender_ids,
-        "content_pattern": config.content_pattern,
-        "match_html": config.match_html,
-        "exclude_self": config.exclude_self,
-        "scan_chat_limit": config.scan_chat_limit,
-        "min_message_length": config.min_message_length,
-    }
+    config_dict = {k: v for k, v in vars(config).items() if k not in {"type", "triggers"}}
 
     if config.type == TriggerType.CRON:
         return CronTrigger(config_dict)
@@ -54,13 +25,15 @@ def create_trigger(config: TriggerConfig) -> BaseTrigger:
         return FileChangeTrigger(config_dict)
     elif config.type == TriggerType.HTTP_CONDITION:
         return HttpConditionTrigger(config_dict)
+    elif config.type == TriggerType.TEAMS_FILE:
+        from .triggers.teams_file_trigger import TeamsFileTrigger
+        return TeamsFileTrigger(config_dict)
     elif config.type == TriggerType.TEAMS_MESSAGE:
-        if TeamsMessageTrigger is None:
-            raise ImportError(
-                f"teams_message trigger requires optional dependencies: {TEAMS_TRIGGER_IMPORT_ERROR}"
-            )
+        from .triggers.teams_trigger import TeamsMessageTrigger
         return TeamsMessageTrigger(config_dict)
     elif config.type == TriggerType.COMPOSITE:
+        if any(tc.type == TriggerType.TEAMS_FILE for tc in config.triggers):
+            raise ValueError("teams_file must be a top-level trigger for queue acknowledgments")
         sub_triggers = [create_trigger(tc) for tc in config.triggers]
         return CompositeTrigger(config_dict, sub_triggers)
     else:
@@ -75,15 +48,46 @@ class TriggerEngine:
 
     def __init__(self):
         self._triggers: Dict[str, BaseTrigger] = {}
+        self._definitions = {}
+
+    def reconcile(self, schedules):
+        """Retain live cursors only for identical triggers. Isolate invalid registrations."""
+        following = TriggerEngine()
+        active = []
+        for schedule in schedules:
+            name = schedule.name
+            definition = (schedule.trigger, schedule.task.agent)
+            if self._definitions.get(name) == definition:
+                following._triggers[name] = self._triggers[name]
+                following._definitions[name] = definition
+            else:
+                try:
+                    following.register(schedule)
+                except Exception as exc:
+                    print(f"  Could not register {name}: {type(exc).__name__}")
+                    continue
+            active.append(schedule)
+        self._triggers = following._triggers
+        self._definitions = following._definitions
+        return active
+
+    def owner(self, name):
+        """The dispatch captures this object to acknowledge even after a reload."""
+        return self._triggers[name]
 
     def register(self, schedule: ScheduleDefinition):
         """Register a schedule's trigger for evaluation."""
-        trigger = create_trigger(schedule.trigger)
+        if schedule.task.task_type == "personal_agent":
+            from .triggers.personal_agent import PersonalAgentTrigger
+            trigger = PersonalAgentTrigger(schedule.task.agent)
+        else:
+            trigger = create_trigger(schedule.trigger)
         # Tag the trigger with its owning schedule's name so stateful triggers
         # (e.g. TeamsMessageTrigger watermarks) can namespace their state.
         if hasattr(trigger, "owner_name"):
             trigger.owner_name = schedule.name
         self._triggers[schedule.name] = trigger
+        self._definitions[schedule.name] = (schedule.trigger, schedule.task.agent)
 
     def evaluate(self, schedule_name: str) -> TriggerResult:
         """Evaluate a single schedule's trigger."""

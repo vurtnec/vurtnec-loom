@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+python=.venv/bin/python
+if [ ! -x "$python" ]; then python=python3; fi
+exec "$python" -m scheduler.services "$@"

@@ -455,7 +455,7 @@ Examples:
     parser.add_argument(
         "--backend",
         type=str,
-        choices=["codex", "claude", "opencode"],
+        choices=["codex", "claude", "opencode", "zcode"],
         default="codex",
         help="Agent backend to use (default: codex)",
     )

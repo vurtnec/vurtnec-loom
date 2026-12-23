@@ -205,6 +205,19 @@ implementation_steps:
 success_criteria: ["All tests pass"]
 ```
 
+## Service and extension boundaries
+
+- Read [docs/architecture.md](docs/architecture.md) for ownership, migration and persistence.
+- The optional launcher reads service choices in `loom.yaml`. Old entry points stay independent.
+- `scheduler/daemon.py` polls and admits work. The shared `scheduler/runner.py`
+  handles execution, record IDs, retries and results. Interactive Feishu chat owns
+  its sessions and never fabricates event data for a queued task.
+- `personal_agent/` contains only generic, read-only research. Machine-specific
+  profiles, private instructions and review scope belong under ignored `local/`
+  or private schedule YAML. Never commit machine-specific data in examples or tests.
+- Display publication and reminder delivery are separate choices. Only agent-approved
+  reminders go to explicitly configured personal destinations.
+
 ## Scheduler Architecture
 
 ### daemon.py

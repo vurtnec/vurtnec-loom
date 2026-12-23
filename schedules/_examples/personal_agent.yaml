@@ -1,0 +1,17 @@
+name: life-assistant
+type: personal_agent
+# project: ~/projects/fanye
+model: astra-6.3
+reasoning: high
+instructions: |
+  根据项目中的个人记忆和近期变化，主动发现值得我关注的事情。
+  没有价值的信息无需提醒。
+schedule:
+  cron: "0 9 * * *"
+  adaptive: true
+# Optional, independent outputs. Bind the recipient in loom.yaml first.
+# notify:
+#   channel: feishu
+#   target: personal
+# publish:
+#   glance: true

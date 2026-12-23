@@ -1,8 +1,15 @@
 claude-agent-sdk>=0.2.95
 openai-codex>=0.1.0b3,<0.2
 pyyaml>=6.0
+mcp>=1.9,<2
 croniter>=2.0.0
 lark-oapi>=1.4.0
 python-dotenv>=1.0.0
 msal>=1.30.0
 requests>=2.31.0
+# websockets is a transitive dep of lark-oapi but isn't pinned by it.
+# Pin to 12.x: lark-oapi 1.5.3 targets the pre-13 API (WebSocketClientProtocol).
+# websockets>=13 rewrites the connection lifecycle and triggers
+# AttributeError: 'ClientConnection' object has no attribute 'recv_messages'
+# when a TLS handshake fails mid-open.
+websockets>=12.0,<13

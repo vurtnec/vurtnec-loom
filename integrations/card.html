@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Personal Agent</title>
+<style>
+:root{color-scheme:dark; font:14px/1.55 system-ui,sans-serif;color:#e5e9ef}
+body{margin:0;padding:12px 16px;background:#20242c;border-radius:10px}
+summary{cursor:pointer;list-style:none;font-weight:550}
+header{display:flex;gap:12px;align-items:baseline;color:#a7c7ff;margin-bottom:5px;font-size:13px}
+time{margin-left:auto;color:#abb5c6;font-size:11px;font-weight:400}
+header:after{content:"＋"}details[open] header:after{content:"−"}
+section{padding:12px 0 0;margin-top:12px;border-top:1px solid #ffffff18}
+p{white-space:pre-wrap;overflow-wrap:anywhere;color:#bac5d5;margin:5px 0}
+button{font:inherit;font-size:12px;color:#b7c4d8;border-radius:4px;border:1px solid #485365;background:none;margin:7px 7px 0 0;padding:3px 9px;cursor:pointer}
+button.active{color:#8bd5ba;border-color:#4f9f8a}
+small{color:#abb5c6}
+textarea{display:block;margin-top:8px;width:100%;box-sizing:border-box;background:#171a20;color:inherit;font:inherit;border:1px solid #788caf;border-radius:5px;padding:6px}
+</style>
+<main>等待发布…</main><small role="status"></small>
+<script>
+const main=document.querySelector('main'), statusLine=document.querySelector('small')
+const endpoint=location.pathname+'/report'
+function node(tag,text=''){const el=document.createElement(tag);el.textContent=text;return el}
+let open, busy=false
+async function update(payload){
+  if(busy||(!payload&&main.querySelector("textarea")))return
+  busy=true
+  try{
+    const resp=await fetch(endpoint,payload?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}:{})
+    if(!resp.ok){
+      if(resp.status===404)main.textContent='等待发布…'
+      statusLine.textContent=resp.status===409?'内容已更新，请刷新后再标注':resp.status===404?'':'暂时无法更新'
+      return
+    }
+    const data=await resp.json(), box=node('details'), summary=node('summary'), head=node('header',data.title)
+    const change=data.sections.find(s=>s.checked)
+    head.append(node('time',change?'新发现 · '+change.checked.slice(11,16):data.generated.slice(5,16).replace('T',' ')))
+    summary.append(head,node('div',change?.title||data.headline))
+    box.open=open??!data.collapsed
+    box.ontoggle=()=>{open=box.open}
+    box.append(summary)
+    function controls(target){
+      const wrap=node('div'), old=data.feedback[target]||{}
+      for(const [mark,label] of [['agree','认同'],['correct','纠正']]){
+        const btn=node('button',label)
+        if(old.mark===mark)btn.className='active'
+        btn.onclick=()=>{
+          const save=(mark,note='')=>update({target,generated:data.generated,mark,note,revision:old.annotated_at||''})
+          if(mark==='agree')return save(old.mark==='agree'?'':'agree')
+          if(main.querySelector('textarea'))return
+          const form=node('div'), input=node('textarea'), submit=node('button','保存'), cancel=node('button','取消')
+          input.placeholder='说说你的判断'
+          input.value=old.note||''
+          input.maxLength=2000
+          submit.onclick=()=>save('correct',input.value)
+          cancel.onclick=()=>form.remove()
+          form.append(input,submit,cancel)
+          if(old.mark==='correct'){
+            const undo=node('button','撤回纠正')
+            undo.onclick=()=>save('')
+            form.append(undo)
+          }
+          wrap.append(form)
+          input.focus()
+        }
+        wrap.append(btn)
+      }
+      if(old.note)wrap.append(node('p',old.note))
+      return wrap
+    }
+    if(change)box.append(node('p',data.headline))
+    box.append(controls('headline'))
+    for(const item of data.sections){
+      const sec=node('section')
+      sec.append(node('strong',item.title),node('p',item.text))
+      if(item.target)sec.append(controls(item.target))
+      box.append(sec)
+    }
+    main.replaceChildren(box)
+    statusLine.textContent=data.next_at?'下次复查 · '+data.next_at.slice(11,16):''
+  }catch{statusLine.textContent='暂时无法更新'}finally{busy=false}
+}
+update()
+setInterval(()=>{if(!document.hidden)update()},60000)
+</script></html>

@@ -1,0 +1,12 @@
+# Copy to local/glance.yaml. Native Glance widgets are also supported.
+pages:
+  - name: Dashboard
+    widgets:
+      - type: personal_agent
+        agent: life-assistant
+        title: 生活助手
+        collapsed: true
+        height: 180
+      # - type: personal_agent
+      #   agent: another-assistant
+      #   title: Another assistant

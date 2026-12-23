@@ -31,7 +31,7 @@ import traceback
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 import lark_oapi as lark
 from lark_oapi.api.im.v1 import (
@@ -48,16 +48,13 @@ from lark_oapi.event.callback.model.p2_card_action_trigger import (
 # Add parent directory for imports from the existing codebase
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-import yaml
 
 from agent_protocol import (
     AgentClient,
-    AgentEvent,
     EventType,
     Feature,
     create_agent_client,
 )
-from client import create_client  # kept for backward compat (schedule execution)
 
 from .feishu_cards import (
     ACTION_BACKEND,
@@ -71,7 +68,8 @@ from .feishu_cards import (
     build_select_card,
     truncate,
 )
-from .schedule_loader import load_all_schedules, resolve_env_vars
+from .settings import load as _load_config
+from .provider_models import _claude_settings_default_model
 
 # Session timeout: auto-disconnect after prolonged inactivity (only resets on restart)
 SESSION_TIMEOUT_SECONDS = 50 * 60 * 60
@@ -142,34 +140,6 @@ def _is_claude_like_model(model: str | None) -> bool:
         or value.startswith("claude-")
         or value.startswith("glm-")
     )
-
-
-def _claude_settings_default_model() -> str | None:
-    """Read the Claude Code/cc-switch Opus default model if available."""
-    settings_path = Path.home() / ".claude" / "settings.json"
-    try:
-        with open(settings_path) as f:
-            settings = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return None
-
-    env = settings.get("env", {})
-    opus_default = env.get("ANTHROPIC_DEFAULT_OPUS_MODEL")
-    if opus_default:
-        return opus_default
-
-    selected = str(settings.get("model") or "").strip().upper()
-    if selected:
-        value = env.get(f"ANTHROPIC_DEFAULT_{selected}_MODEL")
-        if value:
-            return value
-
-    for family in ("OPUS", "SONNET", "HAIKU", "FABLE"):
-        value = env.get(f"ANTHROPIC_DEFAULT_{family}_MODEL")
-        if value:
-            return value
-
-    return None
 
 
 def _model_display_for_backend(backend: str, model: str | None) -> str:
@@ -258,7 +228,7 @@ class FeishuBotServer:
     - Supports /new (reset conversation), /stop (stop session), /run (trigger schedule), etc.
     """
 
-    def __init__(self, config: dict, base_dir: Path = None):
+    def __init__(self, config: dict, base_dir: Path = None, *, scheduler=None):
         self.base_dir = base_dir or Path(__file__).parent.parent
         self.config = config
 
@@ -332,13 +302,10 @@ class FeishuBotServer:
 
         self.allowed_user_ids: List[str] = bot_config.get("allowed_user_ids", [])
 
-        # Load schedules for /run command
-        schedules_dir_name = config.get("daemon", {}).get("schedules_dir", "schedules")
-        schedules_dir = self.base_dir / schedules_dir_name
-        self.schedules = {}
-        if schedules_dir.exists():
-            for s in load_all_schedules(schedules_dir):
-                self.schedules[s.name] = s
+        if scheduler is None:
+            from .daemon import SchedulerDaemon
+            scheduler = SchedulerDaemon(config=config, base_dir=self.base_dir)
+        self.scheduler = scheduler
 
         # Lark API client (for sending messages)
         self.lark_client = (
@@ -417,7 +384,7 @@ class FeishuBotServer:
         else:
             print(f"  Project dir: {self.default_project_dir}")
         print(f"  Session timeout: {SESSION_TIMEOUT_SECONDS // 60} minutes")
-        print(f"  Loaded {len(self.schedules)} schedule(s) for /run command")
+        print(f"  Loaded {len(self.scheduler.manual_schedules('feishu'))} schedule(s) for /run command")
         if self.allowed_user_ids:
             print(f"  Allowed users: {self.allowed_user_ids}")
         else:
@@ -435,23 +402,30 @@ class FeishuBotServer:
             asyncio.set_event_loop(new_loop)
             ws_module.loop = new_loop  # Patch the module-level loop
 
-            # macOS system proxy (127.0.0.1:7890) causes SSL handshake
-            # failures (BAD_RECORD_MAC) when both requests and websockets
-            # route through the HTTP CONNECT tunnel.  Setting no_proxy=*
-            # makes all Python HTTP libraries (requests, websockets, urllib)
-            # bypass the proxy.  This only affects Python code in this process;
-            # curl subprocesses used by notifiers are unaffected.
-            import os
+            # Route lark-oapi's outbound HTTP/WS through the same proxy used
+            # by the Teams client. This is required where a corporate SASE
+            # client hijacks system DNS and returns a fake-ip that collides
+            # with a TUN proxy's fake-ip range — the WS endpoint POST and the
+            # WSS upgrade otherwise get killed mid-handshake with
+            # [SSL: UNEXPECTED_EOF_WHILE_READING]. See scheduler/_outbound_proxy.py.
+            from scheduler._outbound_proxy import (
+                build_resilient_session,
+                install_websockets_proxy,
+            )
 
-            os.environ.setdefault("no_proxy", "*")
+            # (1) WS endpoint negotiation: lark-oapi does `import requests`
+            # then `requests.post(...)` for the /callback/ws/endpoint POST.
+            # Rebind the module attribute so those calls reuse our proxied,
+            # retried session.
+            _proxy_session = build_resilient_session()
+            ws_module.requests = _proxy_session
 
-            # Also patch the SDK's requests reference to a no-proxy session
-            # in case the env var is read too late by urllib.
-            import requests as _req
-
-            _no_proxy_session = _req.Session()
-            _no_proxy_session.trust_env = False
-            ws_module.requests = _no_proxy_session
+            # (2) WSS upgrade itself: lark-oapi calls `websockets.connect(...)`
+            # with no proxy arg. Patch the API so the long-lived WS connection
+            # also routes through the proxy — otherwise the handshake hangs
+            # (timed out during opening handshake) once the endpoint POST has
+            # succeeded.
+            install_websockets_proxy()
 
             ws_client.start()
 
@@ -1280,274 +1254,25 @@ class FeishuBotServer:
                 f"Error: {e}\n\nSession has been reset. Please try again.",
             )
 
-    def _resolve_schedule_backend(
-        self, schedule, chat_id: str, project_dir: Path
-    ) -> str:
-        """Pick the agent backend for a /run-triggered schedule.
-
-        Priority (highest first):
-          1. schedule.task.backend  — explicit per-schedule override
-          2. _chat_backends[chat_id] — user's explicit /backend override
-          3. _project_backends[alias] — project-level default
-          4. self.default_backend  — global default
-
-        Do not inherit an active session backend here. Scheduler runs should
-        remain GPT/Codex by default even if an old chat session used Claude.
-        """
-        if schedule.task.backend:
-            return schedule.task.backend
-        if chat_id in self._chat_backends:
-            return self._chat_backends[chat_id]
-        alias = self._get_project_alias(project_dir)
-        if alias and alias in self._project_backends:
-            return self._project_backends[alias]
-        return self.default_backend
-
     def _trigger_schedule(self, schedule_name: str, chat_id: str, message_id: str):
-        """Trigger a predefined schedule by name."""
-        if schedule_name not in self.schedules:
-            available = ", ".join(self.schedules.keys()) or "(none)"
-            self._reply_text(
-                message_id,
-                f"Schedule not found: {schedule_name}\nAvailable: {available}",
-            )
+        """Submit only admitted tasks to the daemon's event loop."""
+        if not self._loop or not self._loop.is_running():
+            self._reply_text(message_id, "Scheduler unavailable.")
             return
 
-        schedule = self.schedules[schedule_name]
-        self._reply_text(
-            message_id,
-            f"Received. Executing schedule: {schedule_name}\n{schedule.description}",
-        )
+        async def reply(success, text, error):
+            result = text[:20000] if success else (error or "Execution failed")[:1000]
+            await asyncio.to_thread(self._send_message, chat_id, f"[{schedule_name}]\n{result}")
 
-        # Execute the schedule's inline task
-        if schedule.task.task_type == "inline" and schedule.task.prompt:
-            prompt = schedule.task.prompt
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            prompt = prompt.replace("{{today}}", today_str)
-            prompt = prompt.replace("{{now}}", datetime.now().isoformat())
+        async def run():
+            try:
+                await self.scheduler.run_schedule_now(schedule_name, "feishu", reply)
+            except ValueError as exc:
+                await asyncio.to_thread(self._reply_text, message_id, str(exc))
+            except Exception:
+                await asyncio.to_thread(self._reply_text, message_id, "Schedule failed. Check local history.")
 
-            project_dir = Path(schedule.task.project_dir).resolve()
-            backend = self._resolve_schedule_backend(schedule, chat_id, project_dir)
-            model = _resolve_schedule_model(
-                backend=backend,
-                schedule_model=schedule.task.model,
-                default_model=self.default_model,
-            )
-            default_timeout = self.config.get("defaults", {}).get("timeout_minutes", 30)
-            timeout = schedule.timeout_minutes or default_timeout
-            max_turns = schedule.task.max_turns or 5
-
-            if self._loop and self._loop.is_running():
-                asyncio.run_coroutine_threadsafe(
-                    self._execute_schedule_and_reply(
-                        prompt,
-                        project_dir,
-                        model,
-                        chat_id,
-                        schedule_name,
-                        timeout,
-                        max_turns,
-                        backend,
-                    ),
-                    self._loop,
-                )
-            else:
-                thread = threading.Thread(
-                    target=lambda: asyncio.run(
-                        self._execute_schedule_and_reply(
-                            prompt,
-                            project_dir,
-                            model,
-                            chat_id,
-                            schedule_name,
-                            timeout,
-                            max_turns,
-                            backend,
-                        )
-                    ),
-                    daemon=True,
-                )
-                thread.start()
-        elif schedule.task.task_type == "standard" and schedule.task.name:
-            project_dir = Path(schedule.task.project_dir).resolve()
-            backend = self._resolve_schedule_backend(schedule, chat_id, project_dir)
-            model = _resolve_schedule_model(
-                backend=backend,
-                schedule_model=schedule.task.model,
-                default_model=self.default_model,
-            )
-            max_iters = schedule.task.max_iterations or 10
-            default_timeout = self.config.get("defaults", {}).get("timeout_minutes", 30)
-            timeout = schedule.timeout_minutes or default_timeout
-
-            # Build template vars (same as daemon)
-            today_str = datetime.now().strftime("%Y-%m-%d")
-            template_vars = {"today": today_str, "now": datetime.now().isoformat()}
-            resolved_params = {}
-            for key, value in schedule.task.params.items():
-                if isinstance(value, str):
-                    for tvar, tval in template_vars.items():
-                        value = value.replace(f"{{{{{tvar}}}}}", str(tval))
-                resolved_params[key] = value
-
-            thread = threading.Thread(
-                target=lambda: asyncio.run(
-                    self._execute_standard_and_reply(
-                        schedule.task.name,
-                        resolved_params,
-                        project_dir,
-                        model,
-                        max_iters,
-                        chat_id,
-                        schedule_name,
-                        timeout,
-                        backend,
-                    )
-                ),
-                daemon=True,
-            )
-            thread.start()
-        else:
-            self._send_message(
-                chat_id,
-                f"Schedule {schedule_name}: unsupported task type.",
-            )
-
-    async def _execute_schedule_and_reply(
-        self,
-        prompt: str,
-        project_dir: Path,
-        model: str,
-        chat_id: str,
-        schedule_name: str,
-        timeout_minutes: int = 15,
-        max_turns: int = 5,
-        backend: str = "codex",
-    ):
-        """Execute a schedule's inline task (one-shot, no session persistence)."""
-        from .inline_executor import run_inline_task
-
-        start_time = datetime.now()
-        try:
-            result = await asyncio.wait_for(
-                run_inline_task(
-                    prompt=prompt,
-                    project_dir=project_dir,
-                    model=model,
-                    max_turns=max_turns,
-                    backend=backend,
-                ),
-                timeout=timeout_minutes * 60,
-            )
-
-            duration = datetime.now() - start_time
-            duration_str = str(duration).split(".")[0]
-
-            if result["success"]:
-                response_text = result.get("response_text", "")
-                if len(response_text) > 25000:
-                    response_text = response_text[:25000] + "\n\n... (truncated)"
-                reply = f"[{schedule_name}] Done ({duration_str})\n\n{response_text}"
-            else:
-                error = result.get("error", "Unknown error")
-                reply = f"[{schedule_name}] Failed ({duration_str})\nError: {error}"
-
-            self._send_message(chat_id, reply)
-
-        except asyncio.TimeoutError:
-            duration = datetime.now() - start_time
-            duration_str = str(duration).split(".")[0]
-            self._send_message(
-                chat_id,
-                f"[{schedule_name}] Timed out after {timeout_minutes} minutes ({duration_str})",
-            )
-        except Exception as e:
-            self._send_message(chat_id, f"[{schedule_name}] Error: {e}")
-            traceback.print_exc()
-
-    async def _execute_standard_and_reply(
-        self,
-        task_name: str,
-        task_params: Dict[str, Any],
-        project_dir: Path,
-        model: str,
-        max_iterations: int,
-        chat_id: str,
-        schedule_name: str,
-        timeout_minutes: int = 120,
-        backend: str = "codex",
-    ):
-        """Execute a standard long-runner task and send result to chat."""
-        from long_run_executor import run_long_task
-
-        start_time = datetime.now()
-        try:
-            project_dir.mkdir(parents=True, exist_ok=True)
-
-            success = await asyncio.wait_for(
-                run_long_task(
-                    task_name=task_name,
-                    task_params=task_params,
-                    project_dir=project_dir,
-                    model=model,
-                    max_iterations=max_iterations,
-                    resume=False,
-                    backend=backend,
-                ),
-                timeout=timeout_minutes * 60,
-            )
-
-            duration = datetime.now() - start_time
-            duration_str = str(duration).split(".")[0]
-
-            # Read state file for final result
-            task_dir_name = Path(task_name).name
-            state_file = project_dir / f"{task_dir_name}_state.json"
-            last_response = ""
-            iterations = 0
-            if state_file.exists():
-                try:
-                    with open(state_file) as f:
-                        state_data = json.load(f)
-                    last_response = state_data.get("last_response", "")
-                    iterations = state_data.get("iteration", 0)
-                except (json.JSONDecodeError, IOError):
-                    pass
-
-            if success:
-                summary = (
-                    last_response[:3000] if last_response else "No response captured"
-                )
-                reply = (
-                    f"[{schedule_name}] Task completed successfully\n"
-                    f"Iterations: {iterations} | Duration: {duration_str}\n\n"
-                    f"{summary}"
-                )
-            else:
-                reply = (
-                    f"[{schedule_name}] Task failed\n"
-                    f"Iterations: {iterations} | Duration: {duration_str}\n\n"
-                    f"Success conditions not met.\n"
-                    f"{last_response[:2000] if last_response else ''}"
-                )
-
-            self._send_message(chat_id, reply)
-
-        except asyncio.TimeoutError:
-            duration = datetime.now() - start_time
-            duration_str = str(duration).split(".")[0]
-            self._send_message(
-                chat_id,
-                f"[{schedule_name}] Timed out after {timeout_minutes} minutes ({duration_str})",
-            )
-        except Exception as e:
-            duration = datetime.now() - start_time
-            duration_str = str(duration).split(".")[0]
-            self._send_message(
-                chat_id,
-                f"[{schedule_name}] Error ({duration_str})\n{e}",
-            )
-            traceback.print_exc()
+        asyncio.run_coroutine_threadsafe(run(), self._loop)
 
     def _send_help(self, chat_id: str, message_id: str):
         """Send help message."""
@@ -1583,18 +1308,19 @@ class FeishuBotServer:
         via the card-action callback, replacing the old two-step
         ``/list`` then ``/run <name>`` flow.
         """
-        if not self.schedules:
+        schedules = self.scheduler.manual_schedules("feishu")
+        if not schedules:
             self._reply_text(message_id, "No schedules loaded.")
             return
 
         options = []
-        for name, sched in self.schedules.items():
+        for name, sched in schedules.items():
             desc = truncate(sched.description or "", 35)
             label = f"{name} — {desc}" if desc else name
             options.append({"text": label, "value": name})
 
         intro = (
-            f"**Schedules** _(loaded: {len(self.schedules)})_\n\nPick one to run now:"
+            f"**Schedules** _(loaded: {len(schedules)})_\n\nPick one to run now:"
         )
         card_json = build_select_card(
             intro_markdown=intro,
@@ -1602,7 +1328,7 @@ class FeishuBotServer:
             options=options,
             action_name=ACTION_SCHEDULE,
         )
-        fallback = "Available schedules: " + ", ".join(self.schedules.keys())
+        fallback = "Available schedules: " + ", ".join(schedules.keys())
         self._reply_card_json(message_id, card_json, fallback_text=fallback)
 
     # ── Card builder (schema 2.0 — full Markdown support) ──────────────
@@ -1955,7 +1681,6 @@ class FeishuBotServer:
             )
             return
 
-        old_backend = self._chat_backends.get(chat_id, self.default_backend)
         self._chat_backends[chat_id] = arg
 
         # Reset model to the new backend's default (unless user explicitly set one)
@@ -2788,56 +2513,6 @@ class FeishuBotServer:
             )
 
 
-def _resolve_schedule_model(
-    backend: str,
-    schedule_model: str | None,
-    default_model: str | None,
-) -> str | None:
-    if schedule_model and not _is_auto_model(schedule_model):
-        return schedule_model
-
-    backend = (backend or "claude").lower().strip()
-    default_value = str(default_model or "").strip()
-    default_lower = default_value.lower()
-    if backend == "codex":
-        if (
-            _is_auto_model(default_model)
-            or default_lower in BACKEND_ALIASES
-            or _is_claude_like_model(default_model)
-        ):
-            return BACKEND_DEFAULT_MODELS["codex"]
-    elif backend == "opencode":
-        if default_model and "/" in default_value:
-            return default_model
-        return None
-    elif backend == "claude":
-        if (
-            _is_auto_model(default_model)
-            or default_lower in BACKEND_ALIASES
-            or _is_codex_model(default_model)
-            or "/" in default_value
-        ):
-            return _claude_settings_default_model() or BACKEND_DEFAULT_MODELS["claude"]
-
-    return default_model or BACKEND_DEFAULT_MODELS.get(backend, BACKEND_DEFAULT_MODELS["claude"])
-
-
-def _load_config(config_path: str) -> dict:
-    """Load scheduler config file."""
-    base_dir = Path(__file__).parent.parent
-    path = Path(config_path)
-    if not path.is_absolute():
-        path = base_dir / config_path
-
-    if not path.exists():
-        print(f"Warning: Config file {config_path} not found, using defaults")
-        return {}
-
-    with open(path) as f:
-        raw = yaml.safe_load(f)
-    return resolve_env_vars(raw) if raw else {}
-
-
 def main():
     parser = argparse.ArgumentParser(
         description="Feishu Bot for Vurtnec Loom",
@@ -2870,7 +2545,7 @@ Examples:
     loop = asyncio.new_event_loop()
 
     # Start bot WebSocket in background thread
-    ws_thread = bot.start(loop=loop)
+    bot.start(loop=loop)
 
     print("Feishu bot is running. Press Ctrl+C to stop.\n")
 

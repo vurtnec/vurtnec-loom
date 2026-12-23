@@ -1,92 +1,79 @@
-"""
-Execution Log
-=============
-
-Tracks schedule execution history with JSON file persistence.
-Follows the same pattern as state_manager.py.
-"""
-
-import json
+"""JSON execution journal shared by the daemon and one-shot commands."""
+from contextlib import contextmanager
 from datetime import datetime
+import fcntl
+import json
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 
 class ExecutionLog:
-    """Track schedule execution history in a JSON file."""
-
     def __init__(self, history_file: str, max_entries: int = 1000):
         self.history_file = Path(history_file)
-        self.max_entries = max_entries
-        self._records: List[Dict[str, Any]] = self._load()
+        self.max_entries = max(1, max_entries)
 
-    def _load(self) -> List[Dict[str, Any]]:
-        if self.history_file.exists():
-            try:
-                with open(self.history_file) as f:
-                    return json.load(f)
-            except (json.JSONDecodeError, IOError):
-                return []
-        return []
+    def get_all_records(self):
+        try:
+            records = json.loads(self.history_file.read_text())
+        except FileNotFoundError:
+            return []
+        if not isinstance(records, list):
+            raise ValueError("Invalid execution history")
+        return records
 
-    def _save(self):
-        # Truncate to max_entries
-        if len(self._records) > self.max_entries:
-            self._records = self._records[-self.max_entries :]
+    @contextmanager
+    def _edit(self):
+        path = self.history_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The journal inode changes on replace, so lock a stable sibling.
+        with path.with_name(path.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            records = self.get_all_records()
+            yield records
+            excess = len(records) - self.max_entries
+            retained = []
+            for row in records:
+                if excess > 0 and row.get("end_time") is not None:
+                    excess -= 1
+                else:
+                    retained.append(row)
+            with NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
+                try:
+                    json.dump(retained, out, ensure_ascii=False, default=str)
+                    out.flush()
+                    os.fsync(out.fileno())
+                    os.replace(out.name, path)
+                finally:
+                    Path(out.name).unlink(missing_ok=True)
 
-        self.history_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.history_file, "w") as f:
-            json.dump(self._records, f, indent=2, default=str)
+    def record_start(self, schedule_name: str, trigger_time: datetime) -> str:
+        run_id = uuid4().hex
+        with self._edit() as records:
+            records.append(dict(run_id=run_id, schedule_name=schedule_name,
+                                trigger_time=trigger_time.isoformat(), start_time=datetime.now().isoformat(),
+                                end_time=None, success=None, iterations=0, error=None))
+        return run_id
 
-    def record_start(self, schedule_name: str, trigger_time: datetime) -> int:
-        """Record a task execution start. Returns the record index."""
-        record = {
-            "schedule_name": schedule_name,
-            "trigger_time": trigger_time.isoformat(),
-            "start_time": datetime.now().isoformat(),
-            "end_time": None,
-            "success": None,
-            "iterations": 0,
-            "error": None,
-        }
-        self._records.append(record)
-        self._save()
-        return len(self._records) - 1
-
-    def record_end(
-        self,
-        index: int,
-        success: bool,
-        iterations: int = 0,
-        error: Optional[str] = None,
-    ):
-        """Record a task execution end."""
-        if 0 <= index < len(self._records):
-            self._records[index]["end_time"] = datetime.now().isoformat()
-            self._records[index]["success"] = success
-            self._records[index]["iterations"] = iterations
-            self._records[index]["error"] = error
-            self._save()
+    def record_end(self, run_id: str, success: bool, iterations=0, error=None, details=None):
+        with self._edit() as records:
+            row = next((r for r in records if r.get("run_id") == run_id), None)
+            if row is None or row["end_time"] is not None:
+                return
+            row.update(end_time=datetime.now().isoformat(), success=success,
+                       iterations=iterations, error=error)
+            for key in ("action_state", "session_id", "action_checkpoint", "agent_status",
+                        "notification", "publication"):
+                if details and key in details:
+                    row[key] = details[key]
 
     def is_running(self, schedule_name: str) -> bool:
-        """Check if a schedule has an active (unfinished) execution."""
-        for record in reversed(self._records):
-            if record["schedule_name"] == schedule_name:
-                if record["end_time"] is None:
-                    return True
-                return False
-        return False
+        rows = [r for r in self.get_all_records() if r["schedule_name"] == schedule_name]
+        if any(r.get("run_id") for r in rows):
+            return any(r.get("run_id") and r["end_time"] is None for r in rows)
+        return bool(rows and rows[-1]["end_time"] is None)
 
-    def get_last_run(self, schedule_name: str) -> Optional[Dict[str, Any]]:
-        """Get the most recent completed execution for a schedule."""
-        for record in reversed(self._records):
-            if (
-                record["schedule_name"] == schedule_name
-                and record["end_time"] is not None
-            ):
-                return record
-        return None
-
-    def get_all_records(self) -> List[Dict[str, Any]]:
-        """Return all execution records."""
-        return list(self._records)
+    def get_last_run(self, schedule_name: str):
+        return next((r for r in reversed(self.get_all_records())
+                     if r["schedule_name"] == schedule_name and r["end_time"] is not None), None)

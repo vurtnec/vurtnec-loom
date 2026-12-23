@@ -6,8 +6,11 @@ Uses subprocess + curl to keep dependencies minimal.
 """
 
 import json
+import time
 import subprocess
+from urllib.parse import urlsplit
 
+from .._outbound_proxy import curl_proxy_args
 from .base import BaseTrigger, TriggerResult
 
 
@@ -24,12 +27,18 @@ class HttpConditionTrigger(BaseTrigger):
         super().__init__(config)
         self.url = config["url"]
         self.headers = config.get("headers", {})
-        self.condition = config.get("condition", {})
+        self.condition = config.get("condition") or {}
+        self.resume_at_field = self.condition.get("resume_at_field")
+        self.resume_at = 0.0
 
     def evaluate(self) -> TriggerResult:
+        if self.resume_at_field and time.time() < self.resume_at:
+            return TriggerResult(fired=False)
         try:
             # Build curl command
-            cmd = ["curl", "-s", "-w", "\n%{http_code}", self.url]
+            host = urlsplit(self.url).hostname
+            proxy_args = ["--noproxy", "*"] if host in {"127.0.0.1", "::1", "localhost"} else curl_proxy_args()
+            cmd = ["curl", "-s", "-w", "\n%{http_code}", *proxy_args, self.url]
             for key, value in self.headers.items():
                 cmd.extend(["-H", f"{key}: {value}"])
 
@@ -43,6 +52,13 @@ class HttpConditionTrigger(BaseTrigger):
 
             if status_code < 200 or status_code >= 300:
                 return TriggerResult(fired=False)
+
+            if self.resume_at_field:
+                payload = json.loads(body)
+                resume_at = payload.get(self.resume_at_field) if isinstance(payload, dict) else None
+                if isinstance(resume_at, (int, float)) and resume_at > time.time():
+                    self.resume_at = resume_at
+                    return TriggerResult(fired=False)
 
             # Evaluate condition
             fired = self._evaluate_condition(body)

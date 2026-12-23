@@ -13,12 +13,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 from agent_protocol import AgentClient, AgentEvent, EventType, Feature
+from github_identity import github_environment
 
 logger = logging.getLogger(__name__)
 
@@ -291,6 +293,7 @@ class OpenCodeAgentClient:
         resume_session_id: str | None = None,
         effort: str | None = None,
         max_turns: int = 1000,
+        github_account: str | None = None,
         **extra: Any,
     ):
         self._project_dir = Path(project_dir).resolve() if project_dir else Path.cwd()
@@ -302,6 +305,13 @@ class OpenCodeAgentClient:
         self._agent = extra.get("agent")
         self._title = extra.get("title")
         self._attach = extra.get("attach")
+        if github_account is not None and (
+            not isinstance(github_account, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", github_account)
+            or self._attach
+        ):
+            raise ValueError("GitHub account isolation requires a login and a local OpenCode process (no attach)")
+        self._github_account = github_account
 
         self._opencode_bin: str | None = None
         self._session_id: str | None = resume_session_id
@@ -309,6 +319,11 @@ class OpenCodeAgentClient:
         self._process: asyncio.subprocess.Process | None = None
         self._stderr_chunks: list[str] = []
         self._stderr_task: asyncio.Task | None = None
+        self._action_lock_fd: int | None = None
+
+    def set_action_lock_fd(self, fd: int | None) -> None:
+        """Inherit the executor's lock during the action turn, not during review."""
+        self._action_lock_fd = fd
 
     @property
     def backend_name(self) -> str:
@@ -339,12 +354,21 @@ class OpenCodeAgentClient:
         self._process = None
         self._connected = False
 
+    async def _execution_environment(self) -> dict[str, str] | None:
+        """Check saved gh identity in a child-only environment, before each turn.
+
+        Do not switch accounts, retrieve/store tokens, or mutate os.environ.
+        Repeat before the action turn so a changed default account fails closed.
+        """
+        return await github_environment(self._github_account, self._project_dir)
+
     async def send_message(self, prompt: str) -> None:
         if not self._connected:
             raise RuntimeError("Not connected -- call connect() first")
         if self._process and self._process.returncode is None:
             raise RuntimeError("OpenCode is already processing a message")
 
+        env = await self._execution_environment()
         cmd = self._build_command(prompt)
         self._stderr_chunks = []
         self._process = await asyncio.create_subprocess_exec(
@@ -352,6 +376,8 @@ class OpenCodeAgentClient:
             cwd=str(self._project_dir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            pass_fds=(() if self._action_lock_fd is None else (self._action_lock_fd,)),
+            **({"env": env} if env is not None else {}),
         )
         if self._process.stderr:
             self._stderr_task = asyncio.create_task(
@@ -390,6 +416,9 @@ class OpenCodeAgentClient:
         return cmd
 
     async def _collect_stderr(self, stream: asyncio.StreamReader) -> None:
+        # Mirror the stdout cap so a long stderr line never trips the
+        # same readline limit while draining diagnostics.
+        stream._limit = 64 * 1024 * 1024
         while True:
             chunk = await stream.readline()
             if not chunk:
@@ -402,6 +431,12 @@ class OpenCodeAgentClient:
 
         proc = self._process
         if proc.stdout:
+            # OpenCode emits one JSONL event per line. A single event can
+            # exceed asyncio's default 64 KiB readline cap (e.g. a tool
+            # result holding a large git diff), which raises
+            # "ValueError: Separator is found, but chunk is longer than limit".
+            # Raise the per-line cap so oversized events parse cleanly.
+            proc.stdout._limit = 64 * 1024 * 1024
             while True:
                 line = await proc.stdout.readline()
                 if not line:
@@ -452,7 +487,17 @@ class OpenCodeAgentClient:
         part = data.get("part") if isinstance(data.get("part"), dict) else {}
         part_type = _event_type(part.get("type"))
 
-        if raw_type in {"step_start", "step_finish", "session_status", "message_updated"}:
+        if raw_type in {"step_start", "step_finish"}:
+            return AgentEvent(
+                type=EventType.SYSTEM,
+                metadata={
+                    "event": raw_type,
+                    "reason": part.get("reason") or data.get("reason"),
+                    "session_id": self._session_id,
+                },
+            )
+
+        if raw_type in {"session_status", "message_updated"}:
             return None
 
         if raw_type == "error" or part_type == "error":
@@ -500,7 +545,9 @@ class OpenCodeAgentClient:
             or ""
         ).lower()
 
-        if raw_type == "tool_use" or status in _RUNNING_TOOL_STATES:
+        # OpenCode's CLI emits terminal tool results as `type: tool_use` too.
+        # The state, not that envelope name, decides whether the tool is done.
+        if status in _RUNNING_TOOL_STATES or (raw_type == "tool_use" and not status):
             return AgentEvent(
                 type=EventType.TOOL_USE,
                 tool_name=str(tool_name),

@@ -68,3 +68,9 @@ temp
 
 # Feishu bot downloaded images
 tmp_images/
+
+# Machine-owned extensions, policies, generated service files, private schedules
+/local/
+/loom.yaml
+/scheduler_history.json.lock
+/.zcode/

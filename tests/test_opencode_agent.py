@@ -9,15 +9,14 @@ from opencode_agent import (
     _normalize_session_entry,
     _should_skip_permissions,
 )
-from scheduler import daemon as daemon_module
+from scheduler import provider_models
 from scheduler import feishu_bot as feishu_bot_module
-from scheduler.daemon import _resolve_model_for_backend as resolve_daemon_model
+from scheduler.provider_models import _resolve_model_for_backend as resolve_daemon_model
 from scheduler.feishu_bot import (
     FeishuBotServer,
     _is_auto_model,
     _is_claude_like_model,
     _model_display_for_backend,
-    _resolve_schedule_model as resolve_feishu_schedule_model,
 )
 
 
@@ -137,13 +136,33 @@ class OpenCodeJsonMappingTests(unittest.TestCase):
         self.assertTrue(event.is_error)
         self.assertEqual(event.result_content, "bad command")
 
-    def test_step_finish_and_unknown_events_are_skipped(self):
-        self.assertIsNone(
-            self.client._map_json_event(
-                {"type": "step_finish", "part": {"type": "step-finish"}}
-            )
+    def test_step_finish_preserves_response_boundary(self):
+        event = self.client._map_json_event(
+            {"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}}
         )
+        self.assertEqual(event.type, EventType.SYSTEM)
+        self.assertEqual(event.metadata, {"event": "step_finish", "reason": "stop", "session_id": None})
         self.assertIsNone(self.client._map_json_event({"type": "unknown"}))
+
+    def test_cli_completed_tool_use_is_a_result(self):
+        event = self.client._map_json_event({
+            "type": "tool_use",
+            "part": {"type": "tool", "tool": "bash", "state": {
+                "status": "completed", "input": {"command": "read only"}, "output": "done",
+            }},
+        })
+        self.assertEqual(event.type, EventType.TOOL_RESULT)
+        self.assertEqual(event.result_content, "done")
+
+    def test_cli_failed_tool_use_is_an_error_result(self):
+        event = self.client._map_json_event({
+            "type": "tool_use",
+            "part": {"type": "tool", "tool": "bash", "state": {
+                "status": "error", "error": "failed",
+            }},
+        })
+        self.assertEqual(event.type, EventType.TOOL_RESULT)
+        self.assertTrue(event.is_error)
 
     def test_error_event(self):
         event = self.client._map_json_event(
@@ -208,7 +227,7 @@ class OpenCodeSchedulerRoutingTests(unittest.TestCase):
 
     def test_schedule_model_override_wins_for_opencode(self):
         self.assertEqual(
-            resolve_feishu_schedule_model(
+            resolve_daemon_model(
                 backend="opencode",
                 schedule_model="github-copilot/gpt-5.4",
                 default_model="gpt-5.6-sol",
@@ -217,8 +236,8 @@ class OpenCodeSchedulerRoutingTests(unittest.TestCase):
         )
 
     def test_daemon_claude_uses_cc_switch_opus_when_default_is_codex_model(self):
-        original = daemon_module._claude_settings_default_model
-        daemon_module._claude_settings_default_model = lambda: "glm-5.2[1M]"
+        original = provider_models._claude_settings_default_model
+        provider_models._claude_settings_default_model = lambda: "glm-5.2[1M]"
         try:
             self.assertEqual(
                 resolve_daemon_model(
@@ -229,11 +248,11 @@ class OpenCodeSchedulerRoutingTests(unittest.TestCase):
                 "glm-5.2[1M]",
             )
         finally:
-            daemon_module._claude_settings_default_model = original
+            provider_models._claude_settings_default_model = original
 
     def test_daemon_claude_auto_falls_back_to_opus_without_cc_switch(self):
-        original = daemon_module._claude_settings_default_model
-        daemon_module._claude_settings_default_model = lambda: None
+        original = provider_models._claude_settings_default_model
+        provider_models._claude_settings_default_model = lambda: None
         try:
             self.assertEqual(
                 resolve_daemon_model(
@@ -244,22 +263,7 @@ class OpenCodeSchedulerRoutingTests(unittest.TestCase):
                 "claude-opus-4-8",
             )
         finally:
-            daemon_module._claude_settings_default_model = original
-
-    def test_feishu_schedule_claude_uses_cc_switch_opus(self):
-        original = feishu_bot_module._claude_settings_default_model
-        feishu_bot_module._claude_settings_default_model = lambda: "glm-5.2[1M]"
-        try:
-            self.assertEqual(
-                resolve_feishu_schedule_model(
-                    backend="claude",
-                    schedule_model=None,
-                    default_model="gpt-5.6-sol",
-                ),
-                "glm-5.2[1M]",
-            )
-        finally:
-            feishu_bot_module._claude_settings_default_model = original
+            provider_models._claude_settings_default_model = original
 
 
 class OpenCodeFeishuCommandTests(unittest.TestCase):

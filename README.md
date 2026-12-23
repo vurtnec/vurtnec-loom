@@ -107,7 +107,7 @@ python long_run_executor.py \
 | `--params` | JSON params for the task |
 | `--project-dir` | Working directory (default: `.`) |
 | `--max-iterations` | Max iterations (default: 5) |
-| `--backend` | Agent backend: `codex`, `claude`, or `opencode` (default: `codex`) |
+| `--backend` | Agent backend: `codex`, `claude`, `opencode`, or experimental `zcode` (default: `codex`) |
 | `--model` | Agent model (backend default if omitted; OpenCode uses `provider/model`) |
 | `--resume` | Resume from last saved state |
 
@@ -124,15 +124,125 @@ python long_run_executor.py \
 
 Cron daemon that runs tasks on a schedule and sends notifications.
 
+### Experimental ZCode CLI backend
+
+The scheduler and long-run executor accept `backend: zcode`. The adapter uses
+native `--prompt --output-format stream-json`, extracts only the final answer,
+and handles process failures, permission refusals and process-group cancellation.
+It does not add ZCode to the Feishu Bot's interactive `/backend` menu.
+
+Use an existing company OpenCode provider with an explicit model selection:
+
+```yaml
+backend: "zcode"
+model: "opencode:your-provider/glm-5.3"
+effort: "xhigh"
+```
+
+The adapter reads only the selected provider/model from
+`~/.config/opencode/opencode.jsonc` at runtime. Set `ZCODE_OPENCODE_CONFIG` to use
+another file. It reuses that provider's API key, HTTPS endpoint and supported
+thinking settings; it does not copy a desktop login token or change subscription
+entitlements. Literal keys and `{env:NAME}` / `{file:path}` key references are
+supported. A minimal company GLM-5.3 request passed on ZCode CLI 0.16.9 on
+2026-10-19; this is a connectivity check, not an end-to-end PR-review test.
+
+Native `account:.../MODEL` selection is separate. The installed desktop 3.15.3 /
+CLI 0.16.9 failed with `account:bigmodel-team-coding-plan/GLM-5.3` before a model
+request. The
+[upstream standalone account runtime](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/packages/bootstrap/src/app/standalone-account-provider-runtime.ts)
+also limits standalone account discovery and request authentication to
+`individual-coding-plan`. A working desktop team login is not proof of standalone
+CLI team support. Use the explicit company API-provider route above for this setup.
+
+The adapter creates temporary 0600 provider files in a private directory and
+removes them on disconnect. For the OpenCode route, these files contain the
+selected API key; the key is not placed in command arguments or repository files,
+and its literal value is redacted from adapter events/errors. Only the selected
+provider/model is available, preventing registry fallback to a personal provider.
+Global ZCode and OpenCode settings are unchanged. MCP and skills still come from
+ZCode's own configuration, not OpenCode's.
+`xhigh` maps to the catalog's `max` reasoning level. Permission mode is explicitly
+`guarded`, not CLI-default `yolo`; operations needing approval fail unattended.
+This is not an OS sandbox or a replacement for Long Runner security hooks.
+
+The CLI has no `--max-turns` flag: `max_turns` is not an enforced budget for this
+backend. Use the scheduler's `timeout_minutes`. Long-run calls outside the scheduler
+need their own timeout. Resumption uses an explicit session ID, never `--continue`.
+App-bundle paths are detected automatically on macOS; other layouts can use the
+`ZCODE_BIN`, `ZCODE_NODE_BIN` and `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` environment
+variables shown in `.env.example`. New Python backend code requires a daemon restart;
+YAML hot reload alone cannot load it into an already-running process.
+
+Offline adapter tests (fake CLI subprocess, no real review or model request):
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p 'test_zcode_agent.py' -v
+```
+
+### Run the scheduler
+
 ```bash
 python -m scheduler.daemon              # start daemon
 python -m scheduler.daemon --once       # run one cycle and exit
 python -m scheduler.daemon --run <name> # run a specific schedule now
 ```
 
+### Personal agents and optional services
+
+For a project-aware, read-only assistant use Python 3.11+ and Codex CLI.
+Copy [loom.example.yaml](loom.example.yaml) to `loom.yaml` and
+[the agent example](schedules/_examples/personal_agent.yaml) to
+`schedules/life-assistant.yaml`. Edit the instructions and optionally bind an
+existing project. Run `./loom start`. The short form also accepts
+`model: astra-6.3` as an alias for `gpt-6.3-astra`.
+
+The launcher merges `loom.yaml` over the existing `scheduler_config.yaml`.
+Explicit custom config files remain independent. The scheduler runs by default.
+Interactive Feishu chat and Glance can each run without the scheduler.
+The existing `python -m scheduler.daemon` command starts only the scheduler
+and its configured chat adapter. It never starts a second dashboard.
+
+**Private reminders**. Set `FEISHU_APP_ID`, `FEISHU_APP_SECRET` and
+`FEISHU_PERSONAL_OPEN_ID` for an application that can message the intended
+user. Set `notify: {channel: feishu, target: personal}` on the agent. The
+target is an alias in `notifications.feishu.targets`. Chat can stay disabled.
+Email uses the configured SMTP settings and `notifications.email.targets`.
+No target is inferred from recent chats. Missing or invalid targets fail
+delivery without rerunning research. A reviewed alert is claimed once per
+agent, day, target and subject. A crash during a send leaves the delivery
+unconfirmed to avoid automatic duplicates. Legacy success templates receive
+only a status string on an approved reminder.
+
+**Dashboard**. Install the Glance executable. Copy
+[glance.example.yaml](glance.example.yaml) to `local/glance.yaml` and enable
+`services.glance.enabled` in `loom.yaml`. Set `publish: {glance: true}` on
+each desired agent and reference its schedule name in the layout. Add as many
+cards as needed. The layout accepts native Glance columns and widgets too.
+Use `./loom glance` to run it alone in the foreground. With autostart enabled,
+`./loom start` launches a separate Glance process before starting the
+scheduler. Stopping the scheduler leaves the dashboard online. The wrapper
+listens on loopback, keeps its PID in `local/runtime/glance.lock` while active,
+and writes background logs to `local/runtime/glance.log`. Open
+[the local dashboard](http://127.0.0.1:8080/). Reload the service for layout
+or port changes. Each card displays a projection of the last published report,
+refreshes while visible, and saves corrections against that report and agent.
+Private history and research datasets are never mounted as web assets.
+
+**Execution boundaries**. Chat `/run`, CLI and timed schedules share one runner.
+Manual execution excludes event-dependent reviews and managed writes.
+Chat only lists eligible plain inline and standard jobs. A chat invocation
+replies to the requesting chat without duplicating scheduled notifications.
+Interactive sessions retain their own provider and conversation settings.
+
+See [architecture and local extensions](docs/architecture.md) and the
+[agent guide](personal_agent/README.md) for scheduling, memory and migration.
+
 ### Create a Schedule
 
-Add a YAML file in `schedules/`. Two types:
+Add a YAML file in `schedules/`. Choose `inline`, `standard`, `local_command`, or `personal_agent`.
+
+**Personal agent** — [copy this example](schedules/_examples/personal_agent.yaml) to start a read-only Codex assistant. It uses an internal readiness check, persistent follow-ups and independent review. [Configuration, state and recovery](personal_agent/README.md).
 
 **Inline** — just a prompt:
 
@@ -284,8 +394,13 @@ claude-long-runner/
 ├── success_checker.py        # Completion condition evaluator
 ├── security.py               # Command allowlisting and validation
 │
+├── loom                      # Optional service launcher
+├── personal_agent/           # Read-only research, scheduling, feedback and memory
+├── integrations/             # Independent Glance service and cards
 ├── scheduler/
-│   ├── daemon.py             # Scheduler main loop and task dispatch
+│   ├── daemon.py             # Schedule catalog, polling and admission
+│   ├── runner.py             # Shared execution lifecycle and recording
+│   ├── agent_executor.py     # Worker process and reviewed PA delivery
 │   ├── feishu_bot.py         # Feishu bot (WebSocket, per-chat sessions, multi-backend)
 │   ├── schedule_loader.py    # YAML schedule parsing
 │   ├── trigger_engine.py     # Trigger evaluation (cron, file, http, composite)

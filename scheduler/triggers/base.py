@@ -39,3 +39,6 @@ class BaseTrigger(ABC):
 
     def mark_fired(self):
         self._last_fired = datetime.now()
+
+    def finish(self, success: Optional[bool]):
+        """Acknowledge a dispatched task; None means interrupted, not completed."""

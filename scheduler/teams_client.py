@@ -34,6 +34,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import msal
 import requests
 
+from scheduler._outbound_proxy import build_resilient_session
+
 
 # Public Microsoft client id for "Microsoft Graph Command Line Tools".
 # Using this avoids requiring users to register their own Entra ID app for
@@ -125,6 +127,12 @@ class TeamsClient:
         self.scopes = list(scopes or DEFAULT_SCOPES)
         self._lock = threading.Lock()
         self._token_cache = msal.SerializableTokenCache()
+
+        # Shared HTTP session: routes through the local proxy when one is
+        # present (essential where a SASE client hijacks DNS and collides
+        # with a TUN proxy — see scheduler/_outbound_proxy.py) and retries
+        # transient TLS/connection resets.
+        self._http = build_resilient_session()
 
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         if TOKEN_CACHE_FILE.exists():
@@ -253,7 +261,7 @@ class TeamsClient:
             headers = {"Authorization": f"Bearer {token}"}
             if json_body is not None:
                 headers["Content-Type"] = "application/json"
-            r = requests.request(
+            r = self._http.request(
                 method,
                 url,
                 headers=headers,

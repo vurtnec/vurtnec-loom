@@ -9,6 +9,9 @@ matches one or more of the configured filters:
 - ``chat_id``              — explicit chat to monitor (skips topic resolution)
 - ``sender_displayname``   — only fire on messages from this exact display name
 - ``allowed_*`` lists      — optional OR allowlist for trusted chats/senders
+- ``poll_interval_seconds`` — minimum delay between Graph polls
+- ``active_*``             — optional weekday/local-time polling windows
+- ``message_fetch_limit``  — recent messages requested per chat and poll
 - ``content_pattern``      — regex that must match the message text/HTML
 - ``capture_groups``       — when ``content_pattern`` has named groups, lift them
                              into trigger_data (e.g. ``pr_id`` from the PR URL)
@@ -21,9 +24,13 @@ a single triggering message.
 
 from __future__ import annotations
 
+import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from ..teams_client import TeamsClient, TeamsMessage, get_teams_client
 from .base import BaseTrigger, TriggerResult
@@ -47,6 +54,31 @@ def _normalise_list(raw: Any) -> List[str]:
     else:
         values = [raw]
     return [str(item).strip() for item in values if str(item).strip()]
+
+
+def _parse_clock_minutes(value: str) -> int:
+    """Parse a 24-hour HH:MM value into minutes after midnight."""
+    match = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", value.strip())
+    if not match:
+        raise ValueError(f"Invalid Teams active-window time: {value!r}")
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def _parse_active_windows(raw: Any) -> List[tuple[int, int]]:
+    """Parse half-open local-time windows such as ``09:30-12:00``."""
+    windows: List[tuple[int, int]] = []
+    for value in _normalise_list(raw):
+        parts = value.split("-", 1)
+        if len(parts) != 2:
+            raise ValueError(f"Invalid Teams active window: {value!r}")
+        start = _parse_clock_minutes(parts[0])
+        end = _parse_clock_minutes(parts[1])
+        if start >= end:
+            raise ValueError(
+                f"Teams active window must end after it starts: {value!r}"
+            )
+        windows.append((start, end))
+    return windows
 
 
 class TeamsMessageTrigger(BaseTrigger):
@@ -99,6 +131,24 @@ class TeamsMessageTrigger(BaseTrigger):
         # Avoids spinning up Claude for "OK" / "收到" acknowledgements.
         self.min_message_length: int = int(config.get("min_message_length", 0))
         self.scan_chat_limit: int = max(1, int(config.get("scan_chat_limit") or 15))
+        self.poll_interval_seconds: int = max(
+            0, int(config.get("poll_interval_seconds") or 0)
+        )
+        self.message_fetch_limit: int = max(
+            1, min(50, int(config.get("message_fetch_limit") or 10))
+        )
+        self.active_weekdays = {
+            int(day) for day in (config.get("active_weekdays") or [])
+        }
+        if any(day < 0 or day > 6 for day in self.active_weekdays):
+            raise ValueError("Teams active_weekdays values must be between 0 and 6")
+        self.active_windows = _parse_active_windows(config.get("active_windows"))
+        timezone_name = config.get("timezone") or "UTC"
+        try:
+            self.active_timezone = ZoneInfo(timezone_name)
+        except Exception as exc:
+            raise ValueError(f"Invalid Teams trigger timezone: {timezone_name!r}") from exc
+        self._last_poll_monotonic: Optional[float] = None
 
         self._client = client or get_teams_client()
         self._resolved_chat_id: Optional[str] = self.explicit_chat_id
@@ -228,32 +278,91 @@ class TeamsMessageTrigger(BaseTrigger):
 
         if self.content_re:
             haystack = msg.body_html if self.match_html else msg.body_text
-            m = self.content_re.search(haystack or "")
-            if not m:
+            matches = list(self.content_re.finditer(haystack or ""))
+            if not matches:
                 return None
-            # Surface named groups; numbered groups go under match_1, match_2, ...
-            captures: Dict[str, Any] = {}
-            for name, val in (m.groupdict() or {}).items():
-                if val is not None:
-                    captures[name] = val
-            for i, val in enumerate(m.groups(), start=1):
-                if val is not None and f"match_{i}" not in captures:
-                    captures[f"match_{i}"] = val
-            captures["matched_text"] = m.group(0)
+
+            all_matches = [self._capture_match(m) for m in matches]
+            captures = dict(all_matches[0])
+            captures["matched_text"] = all_matches[0]["matched_text"]
+            captures["matched_count"] = str(len(all_matches))
+            captures["matched_texts"] = "\n".join(
+                item["matched_text"] for item in all_matches
+            )
+            captures["matched_summary"] = self._summarise_matches(all_matches)
+            captures["matches_json"] = json.dumps(all_matches, ensure_ascii=False)
             return captures
 
         # No content_pattern set → any sender-allowed message matches
         return {}
 
+    @staticmethod
+    def _capture_match(match: re.Match) -> Dict[str, str]:
+        """Surface named groups and numbered groups for one regex match."""
+        captures: Dict[str, str] = {}
+        for name, val in (match.groupdict() or {}).items():
+            if val is not None:
+                captures[name] = val
+        for i, val in enumerate(match.groups(), start=1):
+            if val is not None and f"match_{i}" not in captures:
+                captures[f"match_{i}"] = val
+        captures["matched_text"] = match.group(0)
+        return captures
+
+    @staticmethod
+    def _summarise_matches(matches: List[Dict[str, str]]) -> str:
+        """Compact human-readable summary for notification titles."""
+        labels: List[str] = []
+        for item in matches:
+            repo = item.get("repo")
+            pr_id = item.get("pr_id")
+            if repo and pr_id:
+                labels.append(f"{repo}#{pr_id}")
+            elif item.get("matched_text"):
+                labels.append(item["matched_text"])
+        return ", ".join(labels)
+
     # ------------------------------------------------------------------
     # Evaluate
     # ------------------------------------------------------------------
+
+    def _is_active_at(self, now: Optional[datetime] = None) -> bool:
+        """Return whether ``now`` falls inside this trigger's poll schedule."""
+        local_now = now or datetime.now(self.active_timezone)
+        if local_now.tzinfo is None:
+            local_now = local_now.replace(tzinfo=self.active_timezone)
+        else:
+            local_now = local_now.astimezone(self.active_timezone)
+
+        if self.active_weekdays and local_now.weekday() not in self.active_weekdays:
+            return False
+        if not self.active_windows:
+            return True
+
+        current = local_now.hour * 60 + local_now.minute
+        return any(start <= current < end for start, end in self.active_windows)
+
+    def _poll_is_due(self, now_monotonic: Optional[float] = None) -> bool:
+        """Rate-limit Graph calls independently from the daemon's main loop."""
+        if self.poll_interval_seconds <= 0:
+            return True
+        current = time.monotonic() if now_monotonic is None else now_monotonic
+        if self._last_poll_monotonic is None:
+            return True
+        return current - self._last_poll_monotonic >= self.poll_interval_seconds
+
+    def _mark_poll_started(self, now_monotonic: Optional[float] = None) -> None:
+        self._last_poll_monotonic = (
+            time.monotonic() if now_monotonic is None else now_monotonic
+        )
 
     def _candidate_messages(self) -> List[TeamsMessage]:
         chat_id = self._resolve_chat_id()
         if chat_id:
             since = self._client.get_watermark(self.owner_name, chat_id)
-            return self._client.get_chat_messages(chat_id, since=since)
+            return self._client.get_chat_messages(
+                chat_id, since=since, top=self.message_fetch_limit
+            )
 
         # No specific chat — scan all recent chats. Useful for the "PR URL in
         # any chat" rule. Watermarks are tracked per-(schedule, chat) so
@@ -311,7 +420,9 @@ class TeamsMessageTrigger(BaseTrigger):
             # last poll (typically 0-2 messages). Bigger top inflates response
             # payload without adding signal — server still returns history
             # we'll filter out client-side via `since`.
-            return self._client.get_chat_messages(cid, since=since_ts, top=10)
+            return self._client.get_chat_messages(
+                cid, since=since_ts, top=self.message_fetch_limit
+            )
 
         future_to_cid = {
             _FETCH_POOL.submit(_fetch, cid): cid for cid in targets
@@ -330,6 +441,12 @@ class TeamsMessageTrigger(BaseTrigger):
         return out
 
     def evaluate(self) -> TriggerResult:
+        # Skip before resolving chats or acquiring a token so closed windows and
+        # sub-interval daemon ticks produce zero Microsoft Graph traffic.
+        if not self._is_active_at() or not self._poll_is_due():
+            return TriggerResult(fired=False)
+        self._mark_poll_started()
+
         try:
             messages = self._candidate_messages()
         except Exception as e:

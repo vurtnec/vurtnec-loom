@@ -9,6 +9,7 @@ Works with Slack, Discord, Feishu, and custom endpoints.
 import asyncio
 from typing import Any, Dict
 
+from .._outbound_proxy import curl_proxy_args
 from .base import BaseNotifier
 
 
@@ -27,7 +28,7 @@ class WebhookNotifier(BaseNotifier):
 
         body = self.render_template(body_template, context)
 
-        cmd = ["curl", "-s", "-X", method, url]
+        cmd = ["curl", "-s", "-X", method, *curl_proxy_args(), url]
         for key, value in headers.items():
             cmd.extend(["-H", f"{key}: {value}"])
         cmd.extend(["-d", body])

@@ -16,6 +16,7 @@ import asyncio
 import json
 from typing import Any, Dict
 
+from .._outbound_proxy import curl_proxy_args
 from .base import BaseNotifier
 
 
@@ -44,6 +45,7 @@ class FeishuNotifier(BaseNotifier):
 
         cmd = [
             "curl", "-s", "-X", "POST",
+            *curl_proxy_args(),
             webhook_url,
             "-H", "Content-Type: application/json",
             "-d", json.dumps(payload, ensure_ascii=False),

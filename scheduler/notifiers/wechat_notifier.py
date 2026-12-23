@@ -14,6 +14,7 @@ import asyncio
 import json
 from typing import Any, Dict
 
+from .._outbound_proxy import curl_proxy_args
 from .base import BaseNotifier
 
 
@@ -52,6 +53,7 @@ class WeChatNotifier(BaseNotifier):
             "-s",
             "-X",
             "POST",
+            *curl_proxy_args(),
             f"https://sctapi.ftqq.com/{send_key}.send",
             "-d",
             f"title={title}&desp={body}",
@@ -122,6 +124,7 @@ class WeChatNotifier(BaseNotifier):
             "-s",
             "-X",
             "POST",
+            *curl_proxy_args(),
             "https://wxpusher.zjiecode.com/api/send/message",
             "-H",
             "Content-Type: application/json",

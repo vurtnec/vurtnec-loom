@@ -10,6 +10,7 @@ Supported backends:
   - claude  : Claude Agent SDK (ClaudeSDKClient)
   - codex   : OpenAI Codex Python SDK (AsyncCodex + app-server)
   - opencode: OpenCode CLI (`opencode run --format json`)
+  - zcode   : ZCode CLI (`--prompt --output-format stream-json`)
 
 Design principles:
   1. Minimal surface — only methods the callers actually use.
@@ -220,6 +221,15 @@ def create_agent_client(
         )
 
     elif backend == "codex":
+        # Managed scheduler turns need a fresh child with an inherited action
+        # lock and isolated environment. Existing SDK callers stay unchanged.
+        if extra.pop("exec_transport", False):
+            from codex_exec_agent import CodexExecAgentClient
+            return CodexExecAgentClient(
+                project_dir=project_dir, model=model or "gpt-6.1-sol",
+                effort=effort or "high", resume_thread_id=resume,
+                max_turns=max_turns, **extra,
+            )
         from codex_agent import (
             DEFAULT_CODEX_EFFORT,
             DEFAULT_CODEX_MODEL,
@@ -249,7 +259,16 @@ def create_agent_client(
             **extra,
         )
 
+    elif backend == "zcode":
+        from zcode_agent import ZCodeAgentClient
+
+        return ZCodeAgentClient(
+            project_dir=project_dir, model=model, permission_mode=permission_mode,
+            resume_session_id=resume, effort=effort, max_turns=max_turns,
+            restricted=restricted, system_prompt=system_prompt, **extra,
+        )
+
     else:
         raise ValueError(
-            f"Unknown backend: {backend!r}.  Supported: 'claude', 'codex', 'opencode'"
+            f"Unknown backend: {backend!r}.  Supported: 'claude', 'codex', 'opencode', 'zcode'"
         )
